@@ -23,7 +23,7 @@ Neospike is a memory provider plugin for Hermes Agent. The agent saves short fac
 
 On top of that storage:
 
-- **Automatic recall.** Before each turn, up to 8 matching memories and note sections (cosine 0.70 or more) are added to the agent's context. Items the conversation already contains are skipped.
+- **Automatic recall.** Before each turn, up to 8 matching memories and note sections (cosine 0.67 or more) are added to the agent's context. Items the conversation already contains are skipped.
 - **Preferences in context.** Preferences without a situation are shown once per conversation. Preferences tied to a situation are shown when the current message matches that situation, at most 3 per turn. A constraint always needs a situation, so it is never shown in every conversation.
 - **Dashboard tab** in the Hermes web dashboard: Map (a 3D view of memories, notes and topics, with folders), Notes, Docs, Memory, Preferences, Conversations, Config and Setup. The interface is English or Korean, following the dashboard language.
 - **MCP server** for Claude Code, Hermes and other MCP clients: `mem_search`, `mem_period`, `note_read`, plus `chat_search`, `chat_period` and `chat_read` to search, list and read past Hermes conversations (read-only). One shared server runs on `127.0.0.1` (local HTTP with a token), started by the plugin.

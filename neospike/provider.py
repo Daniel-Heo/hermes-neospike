@@ -238,9 +238,11 @@ _TARGETS = (TARGET_MEMORY, TARGET_PREFERENCE)
 _TARGET_SCHEMA = {"type": "string", "enum": list(_TARGETS), "default": TARGET_MEMORY,
                   "description": "preference: id is pref:N (a preference/constraint)."}
 _SITUATION_SCHEMA = {"type": "string", "maxLength": prefs.SITUATION_CEILING,
-                     "description": "kind preference/constraint: the situation it applies to, one phrase. Empty = every "
-                                    "situation (only a preference the user said directly; a constraint always "
-                                    "needs one)."}
+                     "description": "kind preference/constraint: the situation it applies to, one phrase. Leave it "
+                                    "empty (every situation) when a preference the user said directly is not tied "
+                                    "to one project, tool, file or kind of task: such a preference is loaded in "
+                                    "every conversation. A constraint and an agent_inferred preference always "
+                                    "need one."}
 # The rule sentence lives here only; neospike_memory_save and the prompt point to it.
 RECONCILE_TOOL_TEXT = (
     "A save reply's older items are earlier similar ones, oldest first; the memory just saved is newest. If "

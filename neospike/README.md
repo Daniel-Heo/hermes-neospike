@@ -35,7 +35,7 @@ The plugin does not ship the model. bge-m3 is MIT-licensed and not gated.
 
 ## Recall
 
-Before each turn, up to 8 matching memories and note sections with cosine 0.7 or more are added to the agent's context. Items the conversation already contains are skipped. The block is labelled as untrusted data, not instructions.
+Before each turn, up to 8 matching memories and note sections with cosine 0.67 or more are added to the agent's context. Items the conversation already contains are skipped. The block is labelled as untrusted data, not instructions.
 
 ## Agent tools
 

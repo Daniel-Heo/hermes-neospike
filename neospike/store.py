@@ -48,7 +48,7 @@ DURABLE_BOOST = 0.08
 # 검색 결과에 올릴 후보의 코사인 하한(코사인 단독 문턱). 저장에는 쓰지 않는다.
 # 쓰는 곳: 기억 검색(자동 회상 주입, neospike_memory_search), 노트 검색, 대화 시작 때 환경설정 고르기.
 # MCP mem_search는 주입이 아닌 검색이라 자기 문턱(mcp_server.MEMORY_SEARCH_COSINE_THRESHOLD = 0.50)을 쓴다.
-DEFAULT_SEMANTIC_CUTOFF = 0.70
+DEFAULT_SEMANTIC_CUTOFF = 0.67
 RECENCY_HALF_LIFE_DAYS = 90.0
 FTS_TERM_CAP = 16
 _FTS_WORD = re.compile(r"[\w-]{2,}", flags=re.UNICODE)
