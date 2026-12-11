@@ -4,7 +4,7 @@ A row is a preference or a constraint (type) of one namespace (owner). situation
 - common (situation ''): loaded once per conversation in the <neospike_profile> block;
 - situational (a phrase saying when it applies): injected in the <neospike_situation> block of a turn whose
   message is close to the situation (cosine of the query vector and situation_embedding >= the recall cutoff,
-  store.DEFAULT_SEMANTIC_CUTOFF), once per conversation.
+  store.DEFAULT_SEMANTIC_CUTOFF), on every turn whose message matches (NeospikeProvider._situation_block).
 Only a preference the user said (basis user_said) may be common: an agent_inferred row and every constraint
 need a situation (check_situation; insert_preference/update_preference refuse a common constraint). No revision history: an edit changes the row in place. Ids are their own number space,
 written pref:N in injected lines and tool results.

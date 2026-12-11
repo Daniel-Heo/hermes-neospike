@@ -164,6 +164,23 @@ class SessionSearchService:
                 self.daemon = None
 
 
+TEST_RUNTIME_DIR = "hermes-runtime"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _child_processes_use_test_runtime(tmp_path_factory):
+    """Every child process a test starts through hermes_launch.py runs on this interpreter and a fake Hermes
+    checkout (an empty hermes_bootstrap), never the installed Hermes and its dependency bootstrap. A test that sets
+    or removes HERMES_PYTHON / NEOSPIKE_HERMES_CHECKOUT itself still does so; its monkeypatch restores these."""
+    from neospike import hermes_runtime
+    from neospike.tests.support_embed_service import fake_hermes_checkout
+    checkout = fake_hermes_checkout(tmp_path_factory.mktemp(TEST_RUNTIME_DIR))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(hermes_runtime.ENV_PYTHON, sys.executable)
+        patch.setenv(hermes_runtime.ENV_CHECKOUT, str(checkout))
+        yield checkout
+
+
 @pytest.fixture(scope="session")
 def search_service(tmp_path_factory):
     service = SessionSearchService(tmp_path_factory)
@@ -171,10 +188,25 @@ def search_service(tmp_path_factory):
     service.close()
 
 
-@pytest.fixture(autouse=True)
-def _vector_search_through_session_service(search_service, monkeypatch):
+@pytest.fixture(scope="session", autouse=True)
+def _vector_search_through_session_service(search_service):
+    """Session scope, so a module or class fixture that searches (set up before any function fixture) also
+    reaches the session service, never a service of HERMES_HOME."""
     from neospike import vector_index
-    monkeypatch.setattr(vector_index, "_search_client", search_service)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(vector_index, "_search_client", search_service)
+        yield
+
+
+@pytest.fixture(scope="session")
+def scratch_claude_config(tmp_path_factory):
+    return tmp_path_factory.mktemp("claude_config")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_claude_settings(scratch_claude_config, monkeypatch):
+    """install.py writes Claude Code hooks to $CLAUDE_CONFIG_DIR/settings.json: never the user's real one."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(scratch_claude_config))
 
 
 SERVICE_ADDRESS_GLOB = "neospike/.cache/i.sock"  # the socket (or, in TCP mode, its port file) of a running service

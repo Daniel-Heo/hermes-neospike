@@ -1,6 +1,7 @@
 ﻿"""Contract tests: dashboard Notes / Memory API over the single-writer CLI path."""
 from __future__ import annotations
 
+import functools
 import sqlite3
 import subprocess
 import sys
@@ -29,6 +30,14 @@ _CHILD_BOOT = (
     "from neospike import cli;from neospike.tests.test_notes import BowEmbedder;"
     "cli.EmbeddingClient=BowEmbedder;sys.exit(cli.main())"
 )
+_CLI_MAIN = "sys.exit(cli.main())"
+assert _CHILD_BOOT.endswith(_CLI_MAIN)
+# _CHILD_BOOT whose vector search goes through the pytest session's service (argv[1]: its home; already running,
+# loads no model). A service of the child's own would start inside its first search and load the model meanwhile
+# (7.2 s measured for the first search, more when the full suite runs).
+_SEARCHING_CHILD_BOOT = _CHILD_BOOT[:-len(_CLI_MAIN)] + (
+    "import functools;from neospike import vector_index;from neospike.inference import EmbeddingClient;"
+    "vector_index._search_client=functools.partial(EmbeddingClient,sys.argv.pop(1));" + _CLI_MAIN)
 
 
 class _CliSpy:
@@ -62,6 +71,10 @@ def _child_prefix() -> list[str]:
     return [sys.executable, "-c", _CHILD_BOOT]
 
 
+def _searching_child_prefix(search_home: str) -> list[str]:
+    return [sys.executable, "-c", _SEARCHING_CHILD_BOOT, search_home]
+
+
 @pytest.fixture()
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "hermes"
@@ -71,8 +84,9 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture()
-def client(home: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    monkeypatch.setattr(api, "_cli_argv_base", _child_prefix)
+def client(home: Path, monkeypatch: pytest.MonkeyPatch, search_service) -> TestClient:
+    search_service()  # started before a child process asks it
+    monkeypatch.setattr(api, "_cli_argv_base", functools.partial(_searching_child_prefix, str(search_service.home)))
     monkeypatch.setattr(api.subprocess, "run", _CliSpy(subprocess.run))
     # Writes must go through the child process: this process may only open mode=ro connections.
     monkeypatch.setattr(sqlite3, "connect", _ReadOnlyConnectGuard(sqlite3.connect))
@@ -192,7 +206,8 @@ def test_restore_raises_rev_and_brings_back_the_chosen_body(client: TestClient) 
     assert client.post(f"/notes/{note['id']}/restore", json={"rev": 99}).status_code == 404
 
 
-def test_memory_item_edit_uses_text_cas_and_delete(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_memory_item_edit_uses_text_cas_and_delete(home: Path, monkeypatch: pytest.MonkeyPatch,
+                                                    search_service) -> None:
     from neospike.tests.test_notes import BowEmbedder
     original = "Project Falcon deploys from the release branch only."
     seed = MemoryStore(_db(home), dimensions=DIMENSIONS)
@@ -203,7 +218,7 @@ def test_memory_item_edit_uses_text_cas_and_delete(home: Path, monkeypatch: pyte
         )
     finally:
         seed.close()
-    client = TestClient(_app(monkeypatch))
+    client = TestClient(_app(monkeypatch, search_service))
     listed = client.get("/memories").json()["items"]
     assert [(item["id"], item["editable"], item["scope"]) for item in listed] == [(item_id, True, "project")]
     edited = "Project Falcon deploys from the release branch after review."
@@ -215,8 +230,14 @@ def test_memory_item_edit_uses_text_cas_and_delete(home: Path, monkeypatch: pyte
     assert client.delete(f"/memories/{item_id}").status_code == 404
 
 
-def _app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
-    monkeypatch.setattr(api, "_cli_argv_base", _child_prefix)
+def _app(monkeypatch: pytest.MonkeyPatch, search_service=None) -> FastAPI:
+    """search_service: the child CLI searches through it (else through a service of its own)."""
+    if search_service is None:
+        monkeypatch.setattr(api, "_cli_argv_base", _child_prefix)
+    else:
+        search_service()  # started before a child process asks it
+        monkeypatch.setattr(api, "_cli_argv_base",
+                            functools.partial(_searching_child_prefix, str(search_service.home)))
     monkeypatch.setattr(sqlite3, "connect", _ReadOnlyConnectGuard(sqlite3.connect))
     app = FastAPI()
     app.include_router(api.router)

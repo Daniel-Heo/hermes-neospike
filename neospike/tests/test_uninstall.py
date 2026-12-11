@@ -21,6 +21,12 @@ def install():
     return _install_module()
 
 
+@pytest.fixture(autouse=True)
+def _scratch_claude_settings(tmp_path, monkeypatch, install):
+    """Never the real Claude Code settings: every test here uses a scratch settings.json path."""
+    monkeypatch.setattr(install, "CLAUDE_SETTINGS_PATH", tmp_path / "claude_config" / "settings.json")
+
+
 class _UninstallRunner:
     """subprocess.run stand-in: `claude mcp get neospike-mcp` shows *mcp_home* and `claude mcp get neospike` shows
     *old_home* (None: not registered); the removals change the scratch home the way Hermes and Claude Code would."""

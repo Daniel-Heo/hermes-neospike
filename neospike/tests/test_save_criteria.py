@@ -38,6 +38,13 @@ def test_default_prompt_holds_the_default_text_once():
     assert "Put text over 2000 characters" in prompt and "Markdown memory" in prompt
 
 
+def test_default_asks_for_the_reason_after_the_one_fact_rule():
+    reason = ("Write each memory as the conclusion plus one sentence giving its reason (why it holds, or why it was "
+              "decided), because a conclusion without its reason is repeated as a slogan instead of being applied.")
+    assert DEFAULT_SAVE_CRITERIA.count(reason) == 1
+    assert f"separate neospike_memory_save calls. {reason} Do not save raw transcript" in DEFAULT_SAVE_CRITERIA
+
+
 def test_rule_file_replaces_the_default_sentences(tmp_path):
     prompt = _prompt(tmp_path, f"{CUSTOM} Prefer one fact per item.")
     assert f"{CUSTOM} Prefer one fact per item. {LANG_EN} Put text over 2000 characters" in prompt

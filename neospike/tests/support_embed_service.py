@@ -1,6 +1,7 @@
 ﻿"""Shared helpers for the embedding-service and setup-route tests."""
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -12,9 +13,10 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from neospike import _wincompat as wc
+from neospike._wincompat import fcntl
 from neospike import hermes_runtime
 from neospike.inference import EmbeddingClient
-from neospike.tests.test_wincompat import HARD_KILL, read_line, wait_pid_exit
+from neospike.tests.test_wincompat import HARD_KILL, pid_alive, read_line, wait_pid_exit
 
 ON_WINDOWS = os.name == 'nt'
 SLEEPER_CODE = 'import time; time.sleep(60)'
@@ -81,18 +83,95 @@ def profile_root(tmp_path: Path, monkeypatch):
         yield Path(name)
 
 
-def stop_daemon_of(home: Path, seconds: float = 5) -> None:
-    """Terminate whatever daemon still answers for this profile (best effort)."""
+# A service loading its model (DirectML session creation) may not answer a ping for tens of seconds, and a
+# service killed during that load keeps its handles (owner.lock) until the driver call returns, about a minute
+# on a busy GPU. Both waits are bounded by one model load (MODEL_LOAD_SECONDS).
+STOP_PING_TIMEOUT = 2
+STOP_RETRY_SLICE = .2
+READY_KEY = 'ready'
+
+
+class ServiceNotStopped(AssertionError):
+    """A service of the home may still run: its files must stay for the next cleanup to find it."""
+
+
+def _service_pid_from_log(home: Path) -> int | None:
+    """PID of the last ready line in the home's inference.log (a service the client launched), if alive."""
+    log = cache_dir(home) / 'inference.log'
     try:
-        pid = EmbeddingClient(home, timeout=.2).request('ping')['pid']
-    except (OSError, RuntimeError, ValueError):
+        lines = log.read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and READY_KEY in entry and isinstance(entry.get('pid'), int):
+            return entry['pid'] if pid_alive(entry['pid']) else None
+    return None
+
+
+def lifetime_lock_held(home: Path) -> bool:
+    """True while a process holds the home's owner.lock: a service lives exactly that long (starting, loading,
+    serving or stopping), whether or not it answers."""
+    path = cache_dir(home) / 'owner.lock'
+    try:
+        handle = path.open('r+')
+    except FileNotFoundError:
+        return False
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    return False
+
+
+class _LockFree:
+    def __init__(self, home: Path):
+        self.home = home
+
+    def __call__(self) -> bool:
+        return not lifetime_lock_held(self.home)
+
+
+def _service_pid(home: Path, seconds: float) -> int | None:
+    """PID of the home's service; None when none runs (its owner.lock is free). A service that holds the lock
+    but does not answer in time is looked up in inference.log; ServiceNotStopped if it is not found there."""
+    client = EmbeddingClient(home, timeout=STOP_PING_TIMEOUT)
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return client.request('ping')['pid']
+        except (OSError, RuntimeError, ValueError) as error:
+            if not lifetime_lock_held(home):
+                return None
+            if time.monotonic() >= deadline:
+                pid = _service_pid_from_log(home)
+                if pid is None:
+                    raise ServiceNotStopped(f'service of {home} holds owner.lock but did not answer a ping: '
+                                            f'{error!r}') from error
+                return pid
+        time.sleep(STOP_RETRY_SLICE)
+
+
+def stop_daemon_of(home: Path, seconds: float = 5) -> None:
+    """Stop the daemon of this profile, even one still loading its model or already stopping, and return only
+    once its owner.lock is free (so its folder can be removed); ServiceNotStopped otherwise, which leaves its
+    files for the next cleanup. *seconds* bounds the wait for the process exit code."""
+    pid = _service_pid(home, MODEL_LOAD_SECONDS)
+    if pid is None:
         return
     os.kill(pid, signal.SIGTERM)
     if ON_WINDOWS:  # TerminateProcess skips cleanup: wait until the handles are released
         wait_pid_exit(pid, seconds)
-    else:
-        sock = cache_dir(home) / 'i.sock'
-        poll_until(path_gone(sock), seconds)
+    if not poll_until(_LockFree(home), MODEL_LOAD_SECONDS):
+        raise ServiceNotStopped(f'service {pid} of {home} still holds owner.lock {MODEL_LOAD_SECONDS} s after '
+                                'it was killed')
+    if not ON_WINDOWS:
+        poll_until(path_gone(cache_dir(home) / 'i.sock'), seconds)
 
 
 class _Gone:

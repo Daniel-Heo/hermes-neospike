@@ -20,9 +20,22 @@ from neospike.database import canonical_database_path
 from neospike.notes import NoteService, owned_paths
 from neospike.store import MemoryStore
 from neospike.mcp_headers import authorization_headers
+from neospike import mcp_http
 from neospike.mcp_http import server_url
-from neospike.tests.test_mcp_http import TOKEN, RunningServer, prepare_home, stop_all
+from neospike.tests.test_mcp_http import SERVER_BOOT, TOKEN, RunningServer, prepare_home, stop_all
 from neospike.tests.test_notes import DIMENSIONS, BowEmbedder
+
+# The server process searches through the pytest session's service, which is already running and loads no model.
+# A service of the server's own would start inside the first tools/call that searches (process start about 4.5 s,
+# then its start-up model load competes with that search: 7.2 s measured) and outlast the client's 5 s read
+# timeout; production searches through the installed service, which is already up.
+SEARCH_HOME_VARIABLE = "NEOSPIKE_TEST_SEARCH_HOME"
+_SERVER_MAIN = "sys.exit(s.main(sys.argv[2:]))"
+assert SERVER_BOOT.endswith(_SERVER_MAIN)
+SEARCHING_SERVER_BOOT = SERVER_BOOT[:-len(_SERVER_MAIN)] + (
+    "import functools,os;from neospike import vector_index;from neospike.inference import EmbeddingClient;"
+    f"vector_index._search_client=functools.partial(EmbeddingClient,os.environ['{SEARCH_HOME_VARIABLE}']);"
+    + _SERVER_MAIN)
 
 HAS_MCP = importlib.util.find_spec("mcp") is not None
 needs_mcp = pytest.mark.skipif(not HAS_MCP, reason="optional extra [mcp] is not installed")
@@ -62,7 +75,9 @@ def _save(home: Path, title: str, body: str, tags: list[str]) -> dict:
 
 
 @pytest.fixture()
-def home(tmp_path: Path):
+def home(tmp_path: Path, search_service, monkeypatch: pytest.MonkeyPatch):
+    search_service()  # started before the server process asks it
+    monkeypatch.setenv(SEARCH_HOME_VARIABLE, str(search_service.home))
     home = tmp_path / "hermes"
     home.mkdir()
     prepare_home(home)
@@ -77,6 +92,18 @@ def _child_env() -> dict[str, str]:
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(REPO), env.get("PYTHONPATH"))))
     env["PYTHONIOENCODING"] = "utf-8"
     return env
+
+
+class _SearchingServer(RunningServer):
+    """RunningServer whose process searches through the pytest session's service (SEARCH_HOME_VARIABLE)."""
+
+    def __enter__(self) -> mcp_http.ServerRecord:
+        command = [sys.executable, "-c", SEARCHING_SERVER_BOOT, str(REPO), "--home", str(self.home)]
+        state = mcp_http.ensure_running(self.home, command)
+        log = self.home / "neospike" / ".cache" / "mcp_http.log"
+        assert state == mcp_http.STARTED, (state, log.read_text(encoding="utf-8", errors="replace")
+                                           if log.is_file() else "")
+        return mcp_http.read_record(self.home)
 
 
 class _Scenario:
@@ -101,7 +128,7 @@ class _Scenario:
 
     def run(self):
         import anyio
-        with RunningServer(self.home) as record:
+        with _SearchingServer(self.home) as record:
             self.port = record.port
             return anyio.run(self)
 

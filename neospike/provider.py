@@ -9,6 +9,7 @@ import json
 import math
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 import dataclasses
@@ -120,7 +121,8 @@ SITUATION_HEADER = "Preferences and constraints that apply to the current situat
 
 class SituationTuning:
     """<neospike_situation>: situational preferences/constraints whose situation is close to the turn's
-    message, each once per conversation. No embedding of its own: the query vector of this prefetch's recall."""
+    message, on every turn whose message matches (even when the context already holds the line). No embedding
+    of its own: the query vector of this prefetch's recall."""
     CUTOFF = DEFAULT_SEMANTIC_CUTOFF  # the recall cutoff (user decision: no number of its own)
     MAX_LINES = 3  # per prefetch, most similar first (start value, unmeasured)
 
@@ -219,6 +221,24 @@ def _clip_note_line(line: str, item: Any, room: int) -> str:
     if room - len(_ELLIPSIS) - prefix < _CLIP_MIN_BODY_CHARS:
         return ""
     return line[:room - len(_ELLIPSIS)].rstrip() + _ELLIPSIS
+NOTIFY_SCRIPT = FilePath(__file__).resolve().parent / "tools" / "neospike_notify.py"
+NOTIFY_LAUNCHER = "py -3" if sys.platform == "win32" else "python3"
+
+
+def worker_wait_rule() -> str:
+    """System prompt rule for dispatching to and waiting for Claude Code workers (psmux, pty or one-shot)."""
+    command = f'{NOTIFY_LAUNCHER} "{NOTIFY_SCRIPT.as_posix()}"'
+    return ("To dispatch to or wait for Claude Code workers, use only "
+            f"`{command}`. psmux session worker: `send <session> <task-file> [--clear]`, then `wait <session...> "
+            "--sig-dir <dir> --timeout-min 600`. Interactive `claude` without psmux (pty): launch it with "
+            "CC_SESSION=<name> and CC_SIGNAL_DIR=<dir>, make its Stop/Notification hooks run "
+            f"`{command} signal stop|notify`, then `wait <name> --signal-only --sig-dir <dir> --timeout-min 600`. "
+            "One-shot `claude -p`: start it in the background, then `wait --pid <pid> --timeout-min 600`. "
+            "Always run wait as a background terminal job with completion notification (it prints one line: DONE, "
+            "ASK, TIMEOUT or GONE); never write your own screen-polling loops; on DONE or ASK read the result at "
+            "once. Hermes subagents (delegate_task) need no wait: their result comes back in the conversation.")
+
+
 _DB_ERROR = sqlite3.Error
 _SCOPE_CHOICES = ["global", "project", "session"]
 _SAVE_REQUIRED = ["text", "scope", "subject", "durability", "kind", "basis"]
@@ -576,7 +596,8 @@ class NeospikeProvider(HermesMemoryProvider):
             "user archived it. "
             "Markdown memory is a separate, much narrower store: write there only stable user preferences or "
             "environment facts that apply across projects and must always be in context; project-scoped information "
-            "belongs only in Neospike."
+            "belongs only in Neospike. "
+            + worker_wait_rule()
         )
 
     def _paused(self) -> bool:

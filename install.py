@@ -112,6 +112,18 @@ AUXILIARY_SECTION = "auxiliary"
 PREF_MODEL_TASK = "neospike_pref_reconcile"  # pref_reconcile.LLM_TASK (a test keeps them equal)
 PREF_MODEL_DEFAULT = "auto"
 
+# Claude Code user settings get one Stop and one Notification hook that run the packaged notify tool's
+# `signal` (the wait --signal-only side reads its file). None = $CLAUDE_CONFIG_DIR or ~/.claude (tests set a path).
+CLAUDE_SETTINGS_PATH: Path | None = None
+CLAUDE_CONFIG_ENV, CLAUDE_CONFIG_FOLDER, CLAUDE_SETTINGS_NAME = "CLAUDE_CONFIG_DIR", ".claude", "settings.json"
+CLAUDE_SETTINGS_BACKUP_SUFFIX, CLAUDE_SETTINGS_TMP_SUFFIX = ".neospike-bak", ".neospike-tmp"
+CLAUDE_SETTINGS_INDENT = 2
+CLAUDE_HOOK_EVENTS = (("Stop", "stop"), ("Notification", "notify"))  # (settings hook event, signal kind)
+# provider.NOTIFY_SCRIPT / NOTIFY_LAUNCHER: the same rule, written out because importing the provider needs Hermes.
+NOTIFY_TOOL_FOLDER, NOTIFY_TOOL_NAME = "tools", "neospike_notify.py"
+NOTIFY_LAUNCHER = "py -3" if sys.platform == "win32" else "python3"
+NOTIFY_HOOK_PATTERN = re.compile(r'"([^"]*' + re.escape(NOTIFY_TOOL_NAME) + r')" signal (\w+)\s*$')
+
 
 def _runner_or_default(runner=None):
     # Looked up per call so tests that patch subprocess.run take effect.
@@ -636,6 +648,195 @@ def apply_mcp_registration(python: str, home: Path, runner=None) -> None:
     runner(add, check=True, timeout=PROBE_TIMEOUT_S)
 
 
+def claude_settings_path() -> Path:
+    """Claude Code user settings: CLAUDE_SETTINGS_PATH, else $CLAUDE_CONFIG_DIR/settings.json, else ~/.claude/."""
+    if CLAUDE_SETTINGS_PATH is not None:
+        return Path(CLAUDE_SETTINGS_PATH)
+    folder = os.environ.get(CLAUDE_CONFIG_ENV)
+    return (Path(folder) if folder else Path.home() / CLAUDE_CONFIG_FOLDER) / CLAUDE_SETTINGS_NAME
+
+
+def installed_notify_script(home: Path) -> Path:
+    """The notify tool of the installed plugin copy (<home>/plugins/neospike/tools/neospike_notify.py)."""
+    return home / "plugins" / PLUGIN_FOLDER / NOTIFY_TOOL_FOLDER / NOTIFY_TOOL_NAME
+
+
+def claude_hook_command(home: Path, kind: str) -> str:
+    return f'{NOTIFY_LAUNCHER} "{installed_notify_script(home).as_posix()}" signal {kind}'
+
+
+def _same_path(left: str, right: Path) -> bool:
+    return os.path.normcase(os.path.normpath(left)) == os.path.normcase(os.path.normpath(str(right)))
+
+
+def _notify_hook_kind(hook: object) -> tuple[str, str] | None:
+    """(script path, signal kind) of a command hook that runs the notify tool's signal, else None."""
+    command = hook.get("command") if isinstance(hook, dict) else None
+    found = NOTIFY_HOOK_PATTERN.search(command) if isinstance(command, str) else None
+    return (found.group(1), found.group(2)) if found else None
+
+
+class ClaudeSettings:
+    """settings.json read as JSON with its BOM, newline and final newline, written back atomically after a
+    one-copy backup. *data* is None when the file is unreadable (then *problem* says why)."""
+
+    def __init__(self, path: Path):
+        self.path, self.data, self.problem = path, None, ""
+        try:
+            self.raw = path.read_bytes()
+        except FileNotFoundError:
+            self.raw, self.exists, self.data = b"", False, {}
+            return
+        self.exists = True
+        try:
+            data = json.loads(self.raw.decode("utf-8-sig"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            self.problem = f"not valid JSON ({exc})"
+            return
+        hooks = data.get("hooks", {}) if isinstance(data, dict) else None
+        if not isinstance(hooks, dict) or not all(isinstance(groups, list) for groups in hooks.values()):
+            self.problem = "no JSON object with a hooks object of lists"
+            return
+        self.data = data
+
+    def hook_groups(self, event: str) -> list:
+        return self.data.get("hooks", {}).get(event, [])
+
+    def save(self) -> None:
+        text = json.dumps(self.data, indent=CLAUDE_SETTINGS_INDENT, ensure_ascii=False)
+        if not self.exists or self.raw.endswith(b"\n"):
+            text += "\n"
+        if b"\r\n" in self.raw:
+            text = text.replace("\n", "\r\n")
+        body = (BOM_BYTES if self.raw.startswith(BOM_BYTES) else b"") + text.encode("utf-8")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.exists:
+            self.path.with_name(self.path.name + CLAUDE_SETTINGS_BACKUP_SUFFIX).write_bytes(self.raw)
+        scratch = self.path.with_name(self.path.name + CLAUDE_SETTINGS_TMP_SUFFIX)
+        scratch.write_bytes(body)
+        os.replace(scratch, self.path)
+
+
+def merge_claude_hooks(settings: ClaudeSettings, home: Path) -> str:
+    """Add the Stop/Notification signal hooks to *settings.data* or point existing ones at *home*'s copy.
+    Returns "registered" (one added), "updated" (only commands changed) or "present" (nothing to do)."""
+    added = updated = False
+    for event, kind in CLAUDE_HOOK_EVENTS:
+        command, seen = claude_hook_command(home, kind), False
+        for group in settings.hook_groups(event):
+            for hook in group.get("hooks", []) if isinstance(group, dict) else []:
+                found = _notify_hook_kind(hook)
+                if found is None or found[1] != kind:
+                    continue
+                seen = True
+                if hook["command"] != command:
+                    hook["command"], updated = command, True
+        if not seen:
+            hooks = settings.data.setdefault("hooks", {})
+            hooks.setdefault(event, []).append({"hooks": [{"type": "command", "command": command}]})
+            added = True
+    return "registered" if added else "updated" if updated else "present"
+
+
+def drop_claude_hooks(settings: ClaudeSettings, home: Path) -> bool:
+    """Remove the signal hooks that run *home*'s plugin copy; groups, events and `hooks` emptied by that go
+    too. True = something was removed."""
+    script, removed = installed_notify_script(home), False
+    hooks = settings.data.get("hooks", {})
+    for event, kind in CLAUDE_HOOK_EVENTS:
+        groups = hooks.get(event)
+        if not groups:
+            continue
+        kept_groups = []
+        for group in groups:
+            inner = group.get("hooks") if isinstance(group, dict) else None
+            if not isinstance(inner, list):
+                kept_groups.append(group)
+                continue
+            kept = [hook for hook in inner if not _is_hook_of(hook, kind, script)]
+            if len(kept) == len(inner):
+                kept_groups.append(group)
+                continue
+            removed = True
+            if kept:
+                group["hooks"] = kept
+                kept_groups.append(group)
+        if kept_groups:
+            hooks[event] = kept_groups
+        else:
+            del hooks[event]
+    if removed and not hooks:
+        del settings.data["hooks"]
+    return removed
+
+
+def _is_hook_of(hook: object, kind: str, script: Path) -> bool:
+    found = _notify_hook_kind(hook)
+    return found is not None and found[1] == kind and _same_path(found[0], script)
+
+
+def skip_claude_hooks_for_profile(home: Path) -> bool:
+    """Claude Code user settings are one per user, so only the root home installs their hooks."""
+    if not is_profile(home):
+        return False
+    print(f"Profile home {home}: Claude Code hooks left to the root home ({shared_inference_home(home)}).")
+    return True
+
+
+def apply_claude_hooks(home: Path, dry_run: bool = False) -> str:
+    """Merge the Stop/Notification signal hooks into the Claude Code user settings (one line printed).
+    Returns registered/updated/present, or skipped (profile home, unreadable settings)."""
+    if skip_claude_hooks_for_profile(home):
+        return "skipped"
+    path = claude_settings_path()
+    settings = ClaudeSettings(path)
+    if settings.data is None:
+        print(f"Warning: {path} is {settings.problem}; Claude Code hooks not registered (file left as it is).")
+        return "skipped"
+    outcome = merge_claude_hooks(settings, home)
+    names = "/".join(event for event, _kind in CLAUDE_HOOK_EVENTS)
+    if outcome == "present":
+        print(f"Claude Code {names} hooks already registered in {path}")
+    elif dry_run:
+        print(f"+ {'register' if outcome == 'registered' else 'update'} Claude Code {names} hooks in {path} "
+              f"({claude_hook_command(home, 'stop|notify')})")
+    else:
+        settings.save()
+        print(f"Claude Code {names} hooks {outcome} in {path}")
+    return outcome
+
+
+def uninstall_claude_hooks(home: Path, dry_run: bool) -> None:
+    """Remove this home's Stop/Notification signal hooks from the Claude Code user settings (root home only)."""
+    if skip_claude_hooks_for_profile(home):
+        return
+    path = claude_settings_path()
+    settings = ClaudeSettings(path)
+    if settings.data is None:
+        print(f"Warning: {path} is {settings.problem}; Claude Code hooks left as they are.")
+        return
+    if not drop_claude_hooks(settings, home):
+        print(f"Claude Code hooks: none for {home} in {path} (skipped)")
+        return
+    if dry_run:
+        print("+ remove Claude Code hooks of", installed_notify_script(home), "from", path)
+        return
+    settings.save()
+    print(f"Removed Claude Code hooks of {installed_notify_script(home)} from {path}")
+
+
+def claude_hook_problems(home: Path) -> list[str]:
+    """--check: the signal hooks are missing or run another copy of the tool."""
+    path = claude_settings_path()
+    settings = ClaudeSettings(path)
+    if settings.data is None:
+        return [f"{path} is {settings.problem}; Claude Code Stop/Notification hooks cannot be checked"]
+    if merge_claude_hooks(settings, home) == "present":
+        return []
+    return [f"Claude Code Stop/Notification hooks in {path} are missing or do not run "
+            f"{installed_notify_script(home)} (run install.py again)"]
+
+
 # Skill files that still name a renamed tool are backed up, then rewritten; a rerun is safe.
 def apply_skill_renames(text: str) -> str:
     """*text* with every SKILL_REWRITES pattern applied."""
@@ -1009,6 +1210,7 @@ def run_uninstall(hermes: str, home: Path, dry_run: bool) -> int:
     print(f"Neospike uninstall of {home}{' (dry run: nothing is changed)' if dry_run else ''}")
     uninstall_cron(hermes, home, dry_run)
     uninstall_mcp(home, dry_run)
+    uninstall_claude_hooks(home, dry_run)
     uninstall_daemon(home, dry_run)
     uninstall_plugin(hermes, home, dry_run)
     print_kept_data(home)
@@ -1026,7 +1228,7 @@ def _parse_args() -> argparse.Namespace:
     cli.add_argument("--dry-run", action="store_true",
                      help="Print the cron scripts and cron commands; change nothing")
     cli.add_argument("--uninstall", action="store_true",
-                     help="Remove Neospike from --home (cron job, Claude Code MCP entry, plugin folder); "
+                     help="Remove Neospike from --home (cron job, Claude Code MCP entry and hooks, plugin folder); "
                           "your data and the model stay. With --dry-run: print the plan only")
     return cli.parse_args()
 
@@ -1063,6 +1265,7 @@ def _print_dry_run(hermes: str, home: Path) -> None:
             apply_hermes_mcp_registration(home, dry_run=True)
         for argv in mcp_argv_list(claude, _dry_run_python(home), home):
             print("+", subprocess.list2cmdline(argv))
+    apply_claude_hooks(home, dry_run=True)
 
 
 def mcp_problems(home: Path, runner=None) -> list[str]:
@@ -1086,6 +1289,7 @@ def _run_check(home: Path, hermes: str, required: list[Path], plugin_yaml: Path,
     problems += dependency_decl_errors(plugin_yaml)
     if not is_profile(home):
         problems += mcp_problems(home, runner)
+        problems += claude_hook_problems(home)
     if not skip_cron_for_profile(home):
         problems += cron_problems(home)
     problems += old_install_traces(home)
@@ -1127,7 +1331,9 @@ def _swap_in_plugin(source_dir: Path, plugin_target: Path, scratch: Path) -> Non
     staging, previous = scratch / STAGING_FOLDER, scratch / PREVIOUS_FOLDER
     scratch.mkdir(parents=True, exist_ok=True)
     _remove_tree(staging)
-    shutil.copytree(source_dir, staging, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    # tests·시험 캐시는 원본에만 둔다: 실행 코드는 tests를 쓰지 않고(evaluation/protocol.py·inference.py도 건너뜀) 설치본만 무거워진다
+    shutil.copytree(source_dir, staging, ignore=shutil.ignore_patterns(
+        "__pycache__", "*.pyc", "tests", ".pytest_cache", ".ruff_cache"))
     moved_old = plugin_target.exists()
     if moved_old:
         _remove_tree(previous)
@@ -1201,6 +1407,7 @@ def main() -> int:
         copy_cron_scripts(home)
         apply_cron_jobs(hermes, home)
     apply_mcp_registration(runtime, home)
+    apply_claude_hooks(home)
     print("Installed. Restart the Hermes gateway (hermes gateway restart), then run: python install.py --check")
     return 0
 

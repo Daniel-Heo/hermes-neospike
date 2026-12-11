@@ -36,7 +36,8 @@ def test_prompt_block_has_guidance_item(provider_texts, item):
 # described, and the prompt plus the tool descriptions stay within the budget.
 REMOVED_WORDS = ("weekly", "Sonnet", "note_proposal", "approval review", "topic page", "TOPIC",
                  "inbox", "neospike_review", "neospike_approve", "neospike_reject")  # there is no inbox
-TEXT_BUDGET_CHARS = 7271
+# +201: the default rule asks for each memory's conclusion plus one sentence giving its reason.
+TEXT_BUDGET_CHARS = 7472
 
 
 def test_removed_features_are_not_described_and_the_text_fits(provider_texts):

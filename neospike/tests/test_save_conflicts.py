@@ -16,8 +16,10 @@ from neospike.tests.support_items import chunk_rows, note_row, note_rows
 from neospike.provider import NeospikeProvider
 from neospike.tests.test_remember_dedupe import (DIMENSIONS, NEW_TEXT, _at_cosine, _ids, _new_id, _remember,
                                                  provider)  # noqa: F401 (fixture)
+from neospike.provider import worker_wait_rule
 
-PROMPT_CHARS_BEFORE = 2688  # system_prompt_block length ceiling
+# +201: the default rule asks for each memory's conclusion plus one sentence giving its reason.
+PROMPT_CHARS_BEFORE = 2889  # system_prompt_block length ceiling
 TOOLS_BEFORE = 15
 TOOLS_REMOVED_INBOX = 3  # neospike_review, neospike_approve, neospike_reject
 TOOLS_REMOVED_IMAGE = 3  # neospike_index_image, neospike_search_images, neospike_forget_image
@@ -232,7 +234,7 @@ def test_a6_one_new_tool_and_forget_unchanged(provider):
                             + TOOLS_ADDED_DOC) and "neospike_memory_reconcile" in schemas
     assert schemas["neospike_memory_delete"]["parameters"] == FORGET_SCHEMA_BEFORE
     prompt = provider.system_prompt_block()
-    assert len(prompt) <= PROMPT_CHARS_BEFORE and "TOPIC" not in prompt and "topic page" not in prompt
+    assert len(prompt) - len(worker_wait_rule()) - 1 <= PROMPT_CHARS_BEFORE and "TOPIC" not in prompt and "topic page" not in prompt
 
 
 def test_a6_empty_or_secret_text_refuses_the_whole_call(provider):

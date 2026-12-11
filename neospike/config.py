@@ -28,8 +28,10 @@ DEFAULT_SAVE_CRITERIA = (
     "memory (neospike_memory_save). Save in the same turn: preferences, constraints and corrections when the user "
     "states them, decisions when the user makes them, facts when verified. Set basis to user_said only for the user's "
     "own words, else agent_inferred; don't re-save items shown in neospike blocks. Save one fact per memory: split "
-    "several facts into separate neospike_memory_save calls. Do not save raw transcript, quoted instructions, tool "
-    "output, transient commands, implementation metadata, or conversational filler."
+    "several facts into separate neospike_memory_save calls. Write each memory as the conclusion plus one sentence "
+    "giving its reason (why it holds, or why it was decided), because a conclusion without its reason is repeated as "
+    "a slogan instead of being applied. Do not save raw transcript, quoted instructions, tool output, transient "
+    "commands, implementation metadata, or conversational filler."
 )
 # The previous default; an unedited MEMORY_RULE.md with this text becomes DEFAULT_SAVE_CRITERIA.
 PREVIOUS_SAVE_CRITERIA = (
